@@ -640,6 +640,8 @@
         #cloud-login .cl-out { margin-top: 10px; padding: 8px 14px; font: inherit; font-size: 13px; background: #fff; border: 1px solid #adb5bd; border-radius: 8px; cursor: pointer; }
         .cloud-pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 6px 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; background: #ebfbee; color: #2b8a3e; }
         .cloud-pill[data-st="off"], .cloud-pill[data-st="err"] { background: #fff4e6; color: #d9480f; }
+        .cloud-pill .cp-who { font-weight: 600; color: #868e96; font-size: 11px; }
+        .cloud-pill:not([data-st="on"]) #cloud-state { cursor: pointer; text-decoration: underline; }
         .cloud-pill button { padding: 3px 8px; font: inherit; font-size: 11px; font-weight: 700; color: #495057; background: #fff; border: 1px solid #ced4da; border-radius: 999px; cursor: pointer; }
         /* 만들어 온 시간표 불러오기 */
         .btn.btn-import { background: #fff; color: #212529; border: 1px solid #adb5bd; }
@@ -1090,7 +1092,7 @@
         };
         // ===================== 새 버전 알림 =====================
         // GitHub에 새 프로그램을 올리면, 켜져 있는 창이 몇 분 안에 알아채고 새로고침하라고 알려줌
-        const APP_BUILD = '20261231184032';
+        const APP_BUILD = '20270101093259';
         let newBuildSeen = '';
         async function checkNewBuild() {
             if (window.HABLAB_STUDENT || !/^https?:$/.test(location.protocol) || !/^\d+$/.test(APP_BUILD) || newBuildSeen) return;   // 학생 페이지는 만들던 시간표가 날아가지 않게 막지 않음
@@ -1230,6 +1232,7 @@
             catch (e) { loginMsg('Firebase를 불러오지 못했어요. 인터넷 연결을 확인하고 새로고침해 주세요.', false, true); return; }
             if (!fb.apps || !fb.apps.length) fb.initializeApp(FB_CONFIG);
             fauth = fb.auth(); fdb = fb.firestore(); FV = fb.firestore.FieldValue;
+            if (LS.getItem('fbLongPoll_v1')) { try { fdb.settings({ experimentalForceLongPolling: true, experimentalAutoDetectLongPolling: false, merge: true }); } catch (e) {} }
             try { await fdb.enablePersistence(); } catch (e) { /* 저장 캐시를 못 켜도 그대로 진행 */ }
             fauth.onAuthStateChanged((u) => {
                 if (u) { cloudUser = u; cloudSignedIn(u); }
@@ -1242,14 +1245,34 @@
         function cloudListen() {
             firstReady = new Promise((ok, bad) => {
                 const tryReady = () => { const s = firstSnaps.seats; if (s && firstSnaps.specials && firstSnaps.meta && !(s.empty && s.metadata.fromCache)) ok(); };
-                const fail = (e) => { if (!cloudBooted) bad(e); else setCloudPill('err'); };
+                const fail = (e) => { if (!cloudBooted) bad(e); else cloudRelisten(e); };
+                cloudSubscribe(tryReady, fail);
+            });
+        }
+        let cloudUnsubs = [], relistenTimer = null, relistenWait = 3000;
+        function cloudSubscribe(tryReady, fail) {
+            cloudUnsubs.forEach(f => { try { f(); } catch (e) {} });
+            cloudUnsubs = [
                 fdb.collection(COL('seats')).onSnapshot({ includeMetadataChanges: true }, (snap) => {
+                    if (!snap.metadata.fromCache) relistenWait = 3000;
                     setCloudPill(snap.metadata.fromCache ? 'off' : 'on');
                     if (!cloudBooted) { firstSnaps.seats = snap; tryReady(); } else onSeatsSnap(snap);
-                }, fail);
-                fdb.collection(COL('specials')).onSnapshot((snap) => { if (!cloudBooted) { firstSnaps.specials = snap; tryReady(); } else onSpecialsSnap(snap); }, fail);
-                fdb.collection(COL('meta')).onSnapshot((snap) => { if (!cloudBooted) { firstSnaps.meta = snap; tryReady(); } else onMetaSnap(snap); }, fail);
-            });
+                }, fail),
+                fdb.collection(COL('specials')).onSnapshot((snap) => { if (!cloudBooted) { firstSnaps.specials = snap; tryReady(); } else onSpecialsSnap(snap); }, fail),
+                fdb.collection(COL('meta')).onSnapshot((snap) => { if (!cloudBooted) { firstSnaps.meta = snap; tryReady(); } else onMetaSnap(snap); }, fail)
+            ];
+        }
+        // 실시간 연결에 오류가 나면 그 연결은 멈추므로, 잠시 뒤 다시 연결 (안 올라간 수정은 다시 올림)
+        function cloudRelisten(e) {
+            console.warn('실시간 연결 오류', e);
+            setCloudPill('err', (e && (e.code || e.message)) || '');
+            if (relistenTimer) return;
+            relistenTimer = setTimeout(() => {
+                relistenTimer = null;
+                cloudSubscribe(() => {}, cloudRelisten);
+                setTimeout(cloudPush, 1500);
+            }, relistenWait);
+            relistenWait = Math.min(relistenWait * 2, 60000);
         }
         async function cloudSignedIn(u) {
             if (cloudBooted || cloudSignedIn.busy) return;
@@ -1257,15 +1280,17 @@
             loginMsg('공용 데이터를 불러오는 중...', true);
             cloudListen();
             const slow = setTimeout(() => loginMsg('공용 데이터를 불러오는 중... (인터넷 연결이 느리거나 끊겼어요)', true), 10000);
+            const slow2 = setTimeout(() => { if (!cloudBooted && !LS.getItem('fbLongPoll_v1')) { LS.setItem('fbLongPoll_v1', '1'); loginMsg('다른 방법으로 다시 연결하는 중...', true); setTimeout(() => location.reload(), 800); } }, 20000);
             try { await firstReady; }
             catch (e) {
-                clearTimeout(slow); cloudSignedIn.busy = false;
-                const denied = e && /permission/.test(e.code || e.message || '');
-                loginMsg(denied ? `이 계정(${u.email})은 데이터를 볼 수 있는 허락이 없어요.\nFirebase 보안 규칙의 이메일 목록을 확인해 주세요.`
-                                : `공용 데이터를 불러오지 못했어요. (${(e && (e.code || e.message)) || e})`, false, true);
+                clearTimeout(slow); clearTimeout(slow2); cloudSignedIn.busy = false;
+                const c = (e && (e.code || e.message)) || String(e);
+                loginMsg(/permission/.test(c) ? `이 계정(${u.email})은 데이터를 볼 수 있는 허락이 없어요.\n원장님 계정으로 [직원 계정 관리]에서 이 이메일을 추가해 주세요.`
+                       : /resource-exhausted|quota/i.test(c) ? '오늘 Firebase 무료 사용량을 다 썼어요.\n매일 오후 5시(한국 시간)에 다시 풀려요.'
+                       : `공용 데이터를 불러오지 못했어요. (${c})`, false, true);
                 return;
             }
-            clearTimeout(slow);
+            clearTimeout(slow); clearTimeout(slow2);
             const s = firstSnaps.seats;
             if (s.empty) {
                 // 처음 쓰는 저장소: 이 컴퓨터 데이터를 올림
@@ -1330,7 +1355,7 @@
             synced[kind][id] = j; syncedV[kind][id] = nv;
             fdb.doc(COL(kind) + '/' + id).set({ j, v: nv, by: (cloudUser && cloudUser.email) || '', at: Date.now() }).catch(e => {
                 if (/permission/.test((e && (e.code || e.message)) || '')) cloudResync(kind, id);   // 다른 컴퓨터가 먼저 더 새로 저장함 → 공용 저장소 것을 따름
-                else { console.warn('공용 저장 실패', e); if (syncedV[kind][id] === nv) { synced[kind][id] = null; syncedV[kind][id] = pv; } setCloudPill('err'); }
+                else { console.warn('공용 저장 실패', e); if (syncedV[kind][id] === nv) { synced[kind][id] = null; syncedV[kind][id] = pv; } setCloudPill('err', e && (e.code || e.message)); }
             });
         }
         async function cloudResync(kind, id) {
@@ -1370,7 +1395,7 @@
             for (let i = 0; i < ops.length; i += 400) {
                 const part = ops.slice(i, i + 400), b = fdb.batch();
                 part.forEach(o => { const ref = fdb.doc(COL(o.path)); if (o.del) b.delete(ref); else if (o.merge) b.set(ref, o.data, { merge: true }); else b.set(ref, o.data); });
-                b.commit().catch(e => { console.warn('공용 저장 실패', e); part.forEach(o => o.undo && o.undo()); setCloudPill('err'); });
+                b.commit().catch(e => { console.warn('공용 저장 실패', e); part.forEach(o => o.undo && o.undo()); setCloudPill('err', e && (e.code || e.message)); });
             }
         }
         // 오늘 출석 통과 기록은 여러 컴퓨터 것을 합침
@@ -1467,19 +1492,29 @@
             const right = document.querySelector('.header-right'); if (!right || document.getElementById('cloud-pill')) return;
             const p = document.createElement('div'); p.id = 'cloud-pill'; p.className = 'cloud-pill';
             const owner = String(email || '').toLowerCase() === OWNER_EMAIL;
-            p.innerHTML = '<span id="cloud-state"></span>' + (owner ? '<button type="button" id="cloud-staff">직원 계정 관리</button>' : '') + '<button type="button" id="cloud-out">로그아웃</button>';
+            p.innerHTML = '<span id="cloud-state"></span><span class="cp-who">' + esc(String(email || '').split('@')[0]) + '</span>' + (owner ? '<button type="button" id="cloud-staff">직원 계정 관리</button>' : '') + '<button type="button" id="cloud-out">로그아웃</button>';
             p.title = `${email} 계정으로 로그인됨`;
             right.insertBefore(p, right.firstChild);
             document.getElementById('cloud-out').addEventListener('click', cloudLogout);
             if (owner) document.getElementById('cloud-staff').addEventListener('click', openStaffPanel);
-            setCloudPill(navigator.onLine === false ? 'off' : 'on');
+            setCloudPill(cloudPillSt || (navigator.onLine === false ? 'off' : 'on'), cloudPillCode);
+            document.getElementById('cloud-state').addEventListener('click', () => {
+                const st = cloudPillSt, c = cloudPillCode || '';
+                if (st === 'on') return;
+                uiAlert(st === 'off' ? '인터넷 연결이 끊겼어요.\n다시 연결되면 이 컴퓨터에서 고친 내용이 자동으로 올라가요.'
+                    : /resource-exhausted|quota/i.test(c) ? '오늘 Firebase 무료 사용량을 다 썼어요.\n매일 오후 5시(한국 시간)에 다시 풀리고, 그때 자동으로 다시 연결돼요.\n그 전까지는 컴퓨터끼리 공유가 안 돼요.'
+                    : /permission/.test(c) ? `이 계정은 허락 목록에 없어요.\n원장님 계정으로 [직원 계정 관리]에서 추가해 주세요.`
+                    : `공용 저장소와 연결이 잠깐 끊겼어요. 자동으로 다시 연결하는 중이에요.\n(오류: ${c || '알 수 없음'})`);
+            });
             window.addEventListener('offline', () => setCloudPill('off'));
-            window.addEventListener('online', () => setCloudPill('on'));
         }
-        function setCloudPill(st) {
+        let cloudPillSt = '', cloudPillCode = '';
+        function setCloudPill(st, code) {
+            cloudPillSt = st; cloudPillCode = st === 'err' ? String(code || '') : '';
             const s = document.getElementById('cloud-state'); if (!s) return;
             s.parentElement.dataset.st = st;
-            s.textContent = st === 'on' ? '☁ 실시간 공유 중' : st === 'off' ? '⚠ 연결 끊김 (다시 연결되면 자동 저장)' : '⚠ 공용 저장 실패';
+            s.textContent = st === 'on' ? '☁ 실시간 공유 중' : st === 'off' ? '⚠ 연결 끊김 (누르면 설명)'
+                : /resource-exhausted|quota/i.test(cloudPillCode) ? '⚠ 오늘 사용량 초과 (누르면 설명)' : '⚠ 공유 오류 · 다시 연결 중 (누르면 설명)';
         }
         // ---- 직원 계정 관리 (원장님 계정만): 계정 만들기 + 허락 목록을 한 번에
         const OWNER_EMAIL = 'aroundsparta@gmail.com';
@@ -1633,7 +1668,7 @@
         let currentDayStr = dayKey();
         let calDayStr = new Date().toDateString();   // 자정 백업용 (달력 날짜)
 
-        // 전원 출석 모드: 개인시간표('입실안함' 포함)를 무시하고 모든 회원이 와야 함
+        // 전원 출석 모드: 개인시간표를 무시하고 모든 회원이 와야 함 (단, 지각·결석 등 등록된 일정과 '모든 교시 입실안함' 회원은 그대로 따름)
         // (특이사항·고정석은 그대로 제외). 새로고침해도 유지, 자정에 자동 해제
         let allAttendMode = false, allAttendSince = '';
         try { const m = JSON.parse(LS.getItem('allAttendMode_v1') || 'null'); if (m && m.day === new Date().toDateString()) { allAttendMode = true; allAttendSince = m.since; } } catch (e) {}
@@ -1645,6 +1680,7 @@
             for (const id in seatsData) {
                 const d = seatsData[id];
                 if (d.state === 3 || isEmptyName(d.name)) continue;
+                if (allExemptToday(d)) { if (d.state !== 1) d.state = 4; d.penaltyInfo = null; continue; }   // '모든 교시 입실안함' 회원은 전원 출석에서도 빼줌
                 if (d.state === 1 || d.state === 4 || d.state === 0) d.state = 0;
                 d.penaltyInfo = null;
             }
@@ -2841,7 +2877,7 @@
                 else if (data.state === 1) el.classList.add('green'); 
                 else if (data.state === 4) el.classList.add('gray-all-exempt');
                 else {
-                    if (allAttendMode) { el.classList.add('flashing'); continue; }
+                    if (allAttendMode) { el.classList.add(allExemptToday(data) ? 'gray-all-exempt' : 'flashing'); continue; }
                     let determinedState = 'red'; 
                     let hasActiveSchedule = false;
 
@@ -3168,7 +3204,7 @@
                 const hasSpecial = specialExceptions.find(sp => sp.name === data.name && (!isNewIdle(sp) || spIsActive(sp) || sp.stage));
                 if (hasSpecial) continue;
 
-                let latestMissedTime = allAttendMode ? allAttendSince : null, latestMissedEnd = '';
+                let latestMissedTime = allAttendMode && !allExemptToday(data) ? allAttendSince : null, latestMissedEnd = '';
                 for(let p=0; !allAttendMode && p<9; p++) {
                     const cc = cellAt(data, todayIdx, p);
                     if (currentHM > cc.e) continue;
